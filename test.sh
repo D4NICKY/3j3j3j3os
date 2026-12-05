@@ -1,87 +1,118 @@
 #!/usr/bin/env bash
 #
-# extract_jwt_private_key.sh
+# test.sh
 #
-# Извлекает значение поля "private_key" (или произвольного указанного поля)
-# из payload JWT-токена (например, токена устройства Cloudflare Zero Trust WARP).
+# Полностью автоматизирует получение private_key через usque:
+#   ./test.sh "<team_jwt>"
 #
-# JWT состоит из трёх частей, разделённых точками:
-#   header.payload.signature
-# Каждая часть — это Base64URL-encoded JSON. Скрипт декодирует payload
-# и достаёт из него нужное поле через jq.
+# Делает по порядку:
+#   1) ставит Go, если его нет (через apt, иначе ручной tarball в $HOME)
+#   2) ставит jq, если его нет
+#   3) клонирует и собирает usque, если бинарника ещё нет
+#   4) запускает usque register --jwt <jwt>
+#   5) печатает private_key и остальные поля из config.json
 #
-# Использование:
-#   ./extract_jwt_private_key.sh "<JWT_TOKEN>"
-#   ./extract_jwt_private_key.sh "<JWT_TOKEN>" "other_field_name"
-#   cat token.txt | ./extract_jwt_private_key.sh -
-#
-# Требуется: jq (установить: apt-get install jq / brew install jq)
+# usque: https://github.com/Diniboy1123/usque
 
 set -euo pipefail
 
-FIELD="${2:-private_key}"
+JWT="${1:-}"
+WORKDIR="$HOME/.usque-autosetup"
+CONFIG_FILE="$WORKDIR/config.json"
+USQUE_BIN="$WORKDIR/usque/usque"
 
-if [[ $# -lt 1 ]]; then
-  echo "Использование: $0 <jwt_token|-> [имя_поля]" >&2
+if [[ -z "$JWT" ]]; then
+  echo "Использование: $0 \"<team_jwt>\"" >&2
+  echo "team_jwt берётся с вашей Zero Trust enrollment-страницы" >&2
+  echo "(https://<team-name>.cloudflareaccess.com)." >&2
   exit 1
 fi
 
-if [[ "$1" == "-" ]]; then
-  JWT="$(cat -)"
-else
-  JWT="$1"
-fi
+mkdir -p "$WORKDIR"
 
-# Убираем возможные пробелы/переводы строк
-JWT="$(echo -n "$JWT" | tr -d '[:space:]')"
+log() { echo "[*] $*" >&2; }
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "Ошибка: требуется утилита jq. Установите её (например, apt-get install -y jq)." >&2
-  exit 1
-fi
+have() { command -v "$1" >/dev/null 2>&1; }
 
-# Разбиваем токен на части
-IFS='.' read -r HEADER_B64 PAYLOAD_B64 SIGNATURE_B64 <<< "$JWT"
-
-if [[ -z "${PAYLOAD_B64:-}" ]]; then
-  echo "Ошибка: не удалось распарсить JWT — ожидается формат header.payload.signature" >&2
-  exit 1
-fi
-
-# Функция для корректного base64url-декодирования (с дополнением padding)
-b64url_decode() {
-  local input="$1"
-  # Заменяем base64url символы на стандартные base64
-  input="${input//-/+}"
-  input="${input//_/\/}"
-  # Добавляем недостающий padding
-  local mod4=$(( ${#input} % 4 ))
-  if [[ $mod4 -eq 2 ]]; then
-    input="${input}=="
-  elif [[ $mod4 -eq 3 ]]; then
-    input="${input}="
+# ---------- 1. Go ----------
+if ! have go; then
+  log "Go не найден, пробую установить..."
+  if have apt-get; then
+    if have sudo; then
+      sudo apt-get update -y && sudo apt-get install -y golang-go
+    else
+      apt-get update -y && apt-get install -y golang-go
+    fi
   fi
-  echo -n "$input" | base64 -d 2>/dev/null
-}
+fi
 
-PAYLOAD_JSON="$(b64url_decode "$PAYLOAD_B64")"
+if ! have go; then
+  log "apt не сработал (или недоступен), ставлю Go вручную в \$HOME..."
+  GO_TARBALL="go1.23.4.linux-amd64.tar.gz"
+  curl -fsSL "https://go.dev/dl/${GO_TARBALL}" -o "$WORKDIR/${GO_TARBALL}"
+  rm -rf "$HOME/go-local"
+  mkdir -p "$HOME/go-local"
+  tar -C "$HOME/go-local" -xzf "$WORKDIR/${GO_TARBALL}"
+  export PATH="$HOME/go-local/go/bin:$PATH"
+fi
 
-if [[ -z "$PAYLOAD_JSON" ]]; then
-  echo "Ошибка: не удалось декодировать payload токена" >&2
+if ! have go; then
+  echo "Не удалось установить Go автоматически. Установите вручную: https://go.dev/dl/" >&2
+  exit 1
+fi
+log "Go готов: $(go version)"
+
+# ---------- 2. jq ----------
+if ! have jq; then
+  log "jq не найден, пробую установить..."
+  if have apt-get; then
+    if have sudo; then
+      sudo apt-get install -y jq
+    else
+      apt-get install -y jq
+    fi
+  fi
+fi
+
+if ! have jq; then
+  echo "Не удалось установить jq автоматически. Установите вручную: apt-get install -y jq" >&2
   exit 1
 fi
 
-# Выводим весь payload для контекста (в stderr, чтобы не мешать основному выводу)
-echo "---- Полный payload токена ----" >&2
-echo "$PAYLOAD_JSON" | jq '.' >&2 2>/dev/null || echo "$PAYLOAD_JSON" >&2
-echo "--------------------------------" >&2
-
-# Пытаемся достать нужное поле
-VALUE="$(echo "$PAYLOAD_JSON" | jq -r --arg f "$FIELD" '.[$f] // empty' 2>/dev/null || true)"
-
-if [[ -z "$VALUE" ]]; then
-  echo "Поле '$FIELD' не найдено в payload токена." >&2
-  exit 2
+# ---------- 3. usque ----------
+if [[ ! -x "$USQUE_BIN" ]]; then
+  log "Собираю usque из исходников..."
+  rm -rf "$WORKDIR/usque"
+  git clone --depth 1 https://github.com/Diniboy1123/usque "$WORKDIR/usque"
+  (
+    cd "$WORKDIR/usque"
+    CGO_ENABLED=0 go build -ldflags="-s -w" -o usque .
+  )
 fi
 
-echo "$VALUE"
+if [[ ! -x "$USQUE_BIN" ]]; then
+  echo "Сборка usque не удалась, см. вывод выше." >&2
+  exit 1
+fi
+log "usque готов: $USQUE_BIN"
+
+# ---------- 4. Регистрация ----------
+log "Регистрирую устройство..."
+"$USQUE_BIN" register --jwt "$JWT" -c "$CONFIG_FILE"
+
+# ---------- 5. Вывод результата ----------
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  echo "config.json не создан, проверьте вывод usque выше." >&2
+  exit 1
+fi
+
+PRIVATE_KEY="$(jq -r '.private_key // empty' "$CONFIG_FILE")"
+PUB_KEY="$(jq -r '.endpoint_pub_key // empty' "$CONFIG_FILE")"
+ACCESS_TOKEN="$(jq -r '.access_token // empty' "$CONFIG_FILE")"
+
+echo
+echo "=== Готово ==="
+echo "config file:       $CONFIG_FILE"
+echo "private_key:       $PRIVATE_KEY"
+echo "endpoint_pub_key:  $PUB_KEY"
+echo "access_token:      $ACCESS_TOKEN"
