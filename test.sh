@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT_FILE="${OUT_FILE:-masque-clash.yaml}"
 API_BASE="https://api.cloudflareclient.com/v0a4471"
-SNI_DEFAULT="${SNI_DEFAULT:-4pda.to}"
-SERVER_DEFAULT="${SERVER_DEFAULT:-162.159.198.2}"
 
 for cmd in curl openssl jq; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -14,12 +11,12 @@ for cmd in curl openssl jq; do
 done
 
 if [[ -r /dev/tty ]]; then
-  printf "Введите JWT токен Zero Trust: " > /dev/tty
-  read -rs JWT_TOKEN < /dev/tty
+  printf "Вставьте JWT токен Zero Trust и нажмите Enter: " > /dev/tty
+  IFS= read -r JWT_TOKEN < /dev/tty
   printf "\n" > /dev/tty
 else
-  printf "Введите JWT токен Zero Trust: " >&2
-  read -rs JWT_TOKEN
+  printf "Вставьте JWT токен Zero Trust и нажмите Enter: " >&2
+  IFS= read -r JWT_TOKEN
   printf "\n" >&2
 fi
 
@@ -53,13 +50,21 @@ REG_PAYLOAD="$(jq -n \
     jwt: $jwt
   }')"
 
-# 2. Регистрация по JWT
-REG_RESP="$(curl -fsS -X POST "${API_BASE}/reg" \
+# 2. Регистрация устройства по JWT
+HTTP_CODE="$(curl -sS -o "$TMP_DIR/reg_body.txt" -w "%{http_code}" -X POST "${API_BASE}/reg" \
   -H "User-Agent: okhttp/3.12.1" \
   -H "CF-Client-Version: a-6.30-3596" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Authorization: Bearer ${JWT_TOKEN}" \
   -d "$REG_PAYLOAD")"
+
+REG_RESP="$(cat "$TMP_DIR/reg_body.txt")"
+
+if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 300 ]]; then
+  echo "Ошибка /reg: HTTP $HTTP_CODE" >&2
+  echo "$REG_RESP" >&2
+  exit 1
+fi
 
 DEVICE_ID="$(printf '%s' "$REG_RESP" | jq -r '.id // empty')"
 ACCESS_TOKEN="$(printf '%s' "$REG_RESP" | jq -r '.token // .account.token // empty')"
@@ -69,55 +74,20 @@ if [[ -z "$DEVICE_ID" || -z "$ACCESS_TOKEN" ]]; then
   exit 1
 fi
 
-# 3. Включаем MASQUE (secp256r1)
-ENROLL_RESP="$(curl -fsS -X PATCH "${API_BASE}/reg/${DEVICE_ID}" \
+# 3. Перевод регистрации в режим MASQUE (secp256r1)
+ENROLL_CODE="$(curl -sS -o "$TMP_DIR/enroll_body.txt" -w "%{http_code}" -X PATCH "${API_BASE}/reg/${DEVICE_ID}" \
   -H "User-Agent: okhttp/3.12.1" \
   -H "CF-Client-Version: a-6.30-3596" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -d '{"key_type":"secp256r1","tunnel_type":"masque"}')"
 
-IPV4_ADDR="$(printf '%s' "$ENROLL_RESP" | jq -r '.config.interface.addresses.v4 // .config.interface.addresses.v4 // "172.16.0.2"')"
-IPV6_ADDR="$(printf '%s' "$ENROLL_RESP" | jq -r '.config.interface.addresses.v6 // "2606:4700:110:89c2:d022:2bf5:74b:3ba9"')"
+if [[ "$ENROLL_CODE" -lt 200 || "$ENROLL_CODE" -ge 300 ]]; then
+  echo "Ошибка /reg/${DEVICE_ID}: HTTP $ENROLL_CODE" >&2
+  cat "$TMP_DIR/enroll_body.txt" >&2
+  exit 1
+fi
 
-# 4. Формируем YAML
-cat <<EOF > "$OUT_FILE"
-msq: &msq
-  type: masque
-  private-key: ${PRIV_KEY_B64}
-  public-key: ${PUB_KEY_B64}
-  ip: ${IPV4_ADDR}
-  ipv6: ${IPV6_ADDR}
-  mtu: 1280
-  udp: true
-  remote-dns-resolve: true
-  dns: [1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001]
-
-proxies:
-- name: "MASQUE"
-  server: ${SERVER_DEFAULT}
-  port: 443
-  sni: ${SNI_DEFAULT}
-  <<: *msq
-- name: "MASQUE h2"
-  server: ${SERVER_DEFAULT}
-  port: 443
-  sni: ${SNI_DEFAULT}
-  network: h2
-  <<: *msq
-
-proxy-groups:
-- name: WARP
-  type: select
-  icon: https://www.vectorlogo.zone/logos/cloudflare/cloudflare-icon.svg
-  proxies:
-    - "MASQUE"
-    - "MASQUE h2"
-  url: 'http://speed.cloudflare.com/'
-  interval: 300
-rules:
-- MATCH,WARP
-EOF
-
-chmod 600 "$OUT_FILE"
-cat "$OUT_FILE"
+# 4. Выводим только private-key и public-key
+printf "private-key: %s\n" "$PRIV_KEY_B64"
+printf "public-key: %s\n" "$PUB_KEY_B64"
