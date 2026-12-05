@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-API_BASE="https://api.cloudflareclient.com/v0a4471"
+API_BASE="https://api.cloudflareclient.com/v0a2158"
 
 for cmd in curl openssl jq; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -36,58 +36,71 @@ openssl ec -in "$TMP_DIR/priv.pem" -pubout -outform DER -out "$TMP_DIR/pub_spki.
 
 PRIV_KEY_B64="$(base64 -w 0 "$TMP_DIR/priv_pkcs8.der" 2>/dev/null || base64 "$TMP_DIR/priv_pkcs8.der" | tr -d '\n')"
 PUB_KEY_B64="$(base64 -w 0 "$TMP_DIR/pub_spki.der" 2>/dev/null || base64 "$TMP_DIR/pub_spki.der" | tr -d '\n')"
+TOS_NOW="$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")"
 
+# Тело запроса без лишнего поля "jwt" внутри JSON
 REG_PAYLOAD="$(jq -n \
   --arg key "$PUB_KEY_B64" \
-  --arg jwt "$JWT_TOKEN" \
+  --arg tos "$TOS_NOW" \
   '{
     key: $key,
     install_id: "",
     fcm_token: "",
-    tos: "2024-01-01T00:00:00.000Z",
+    tos: $tos,
+    model: "Android",
     type: "Android",
-    locale: "en_US",
-    jwt: $jwt
+    locale: "en_US"
   }')"
 
-# 2. Регистрация устройства по JWT
-HTTP_CODE="$(curl -sS -o "$TMP_DIR/reg_body.txt" -w "%{http_code}" -X POST "${API_BASE}/reg" \
+# 2. Регистрация устройства по Zero Trust JWT в заголовке Authorization
+REG_CODE="$(curl -sS -o "$TMP_DIR/reg.json" -w "%{http_code}" -X POST "${API_BASE}/reg" \
   -H "User-Agent: okhttp/3.12.1" \
-  -H "CF-Client-Version: a-6.30-3596" \
+  -H "CF-Client-Version: a-6.10-2158" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Authorization: Bearer ${JWT_TOKEN}" \
   -d "$REG_PAYLOAD")"
 
-REG_RESP="$(cat "$TMP_DIR/reg_body.txt")"
+REG_RESP="$(cat "$TMP_DIR/reg.json")"
 
-if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 300 ]]; then
-  echo "Ошибка /reg: HTTP $HTTP_CODE" >&2
+if [[ "$REG_CODE" -lt 200 || "$REG_CODE" -ge 300 ]]; then
+  echo "Ошибка регистрации (HTTP $REG_CODE):" >&2
   echo "$REG_RESP" >&2
   exit 1
 fi
 
-DEVICE_ID="$(printf '%s' "$REG_RESP" | jq -r '.id // empty')"
-ACCESS_TOKEN="$(printf '%s' "$REG_RESP" | jq -r '.token // .account.token // empty')"
+DEVICE_ID="$(printf '%s' "$REG_RESP" | jq -r '.id // .result.id // empty')"
+ACCESS_TOKEN="$(printf '%s' "$REG_RESP" | jq -r '.token // .result.token // .account.token // empty')"
 
 if [[ -z "$DEVICE_ID" || -z "$ACCESS_TOKEN" ]]; then
-  echo "Ошибка: не удалось получить id или token из ответа /reg" >&2
+  echo "Ошибка: сервер не вернул id или access_token:" >&2
+  echo "$REG_RESP" >&2
   exit 1
 fi
 
-# 3. Перевод регистрации в режим MASQUE (secp256r1)
-ENROLL_CODE="$(curl -sS -o "$TMP_DIR/enroll_body.txt" -w "%{http_code}" -X PATCH "${API_BASE}/reg/${DEVICE_ID}" \
+# 3. Переключение туннеля в режим MASQUE (secp256r1)
+ENROLL_CODE="$(curl -sS -o "$TMP_DIR/enroll.json" -w "%{http_code}" -X PATCH "${API_BASE}/reg/${DEVICE_ID}" \
   -H "User-Agent: okhttp/3.12.1" \
-  -H "CF-Client-Version: a-6.30-3596" \
+  -H "CF-Client-Version: a-6.10-2158" \
   -H "Content-Type: application/json; charset=UTF-8" \
   -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -d '{"key_type":"secp256r1","tunnel_type":"masque"}')"
 
+ENROLL_RESP="$(cat "$TMP_DIR/enroll.json")"
+
 if [[ "$ENROLL_CODE" -lt 200 || "$ENROLL_CODE" -ge 300 ]]; then
-  echo "Ошибка /reg/${DEVICE_ID}: HTTP $ENROLL_CODE" >&2
-  cat "$TMP_DIR/enroll_body.txt" >&2
+  echo "Ошибка активации MASQUE (HTTP $ENROLL_CODE):" >&2
+  echo "$ENROLL_RESP" >&2
   exit 1
 fi
 
-# 4. Выводим только private-key и public-key
+# Проверка, что сервер реально вернул сетевую конфигурацию (не пустышка)
+SERVER_IP4="$(printf '%s' "$ENROLL_RESP" | jq -r '.config.interface.addresses.v4 // .result.config.interface.addresses.v4 // empty')"
+if [[ -z "$SERVER_IP4" ]]; then
+  echo "Ошибка: MASQUE не подтверждён сервером (нет IPv4 в ответе):" >&2
+  echo "$ENROLL_RESP" >&2
+  exit 1
+fi
+
+# 4. Выводим только подтверждённые ключи
 printf "private-key: %s\n" "$PRIV_KEY_B64"
 printf "public-key: %s\n" "$PUB_KEY_B64"
