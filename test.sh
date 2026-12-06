@@ -1,62 +1,143 @@
 #!/usr/bin/env bash
 #
-# test.sh
+# test.sh — чистая bash-реализация регистрации Cloudflare WARP (MASQUE)
+# без usque-бинарника и без Go. Повторяет 1:1 то, что делают
+# cmd/register.go + api/cloudflare.go проекта usque
+# (https://github.com/Diniboy1123/usque, MIT), но обычными
+# curl/openssl-запросами, т.к. сама регистрация — это plain HTTPS,
+# а QUIC/MASQUE нужен только для самого туннеля, не для получения ключа.
 #
-# Запуск:  bash test.sh "<team_jwt>"   (chmod +x не нужен)
+# Запуск:  bash test.sh "<team_jwt>"
 #
-# Ожидает, что бинарник usque уже лежит рядом со скриптом (файл "usque"
-# в той же папке, добавленный в проект/репозиторий). Ничего не собирает
-# и не ставит Go — только:
-#   1) проверяет, что ./usque и jq на месте
-#   2) запускает usque register --jwt <jwt>
-#   3) печатает private_key и остальные поля из config.json
+# Требуются только: curl, openssl, jq (все обычно уже есть в Codespaces).
 #
-# usque: https://github.com/Diniboy1123/usque
+# Регистрируя устройство, вы соглашаетесь с Terms of Service Cloudflare:
+# https://www.cloudflare.com/application/terms/
 
 set -euo pipefail
 
 JWT="${1:-}"
+DEVICE_NAME="${2:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-USQUE_BIN="$SCRIPT_DIR/usque"
 CONFIG_FILE="$SCRIPT_DIR/config.json"
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+API_URL="https://api.cloudflareclient.com"
+API_VERSION="v0a4471"
+UA_HEADER="User-Agent: WARP for Android"
+CFVER_HEADER="CF-Client-Version: a-6.35-4471"
+CT_HEADER="Content-Type: application/json; charset=UTF-8"
+
+for bin in curl openssl jq; do
+  command -v "$bin" >/dev/null 2>&1 || { echo "Нужен '$bin', установите: sudo apt-get install -y $bin" >&2; exit 1; }
+done
 
 if [[ -z "$JWT" ]]; then
-  echo "Использование: bash $0 \"<team_jwt>\"" >&2
+  echo "Использование: bash $0 \"<team_jwt>\" [device_name]" >&2
+  echo "team_jwt берётся с вашей Zero Trust enrollment-страницы" >&2
+  echo "(https://<team-name>.cloudflareaccess.com/warp)." >&2
   exit 1
 fi
 
-have() { command -v "$1" >/dev/null 2>&1; }
+log() { echo "[*] $*" >&2; }
 
-if [[ ! -f "$USQUE_BIN" ]]; then
-  echo "Не найден бинарник usque: $USQUE_BIN" >&2
-  echo "Положите файл 'usque' (скачанный или собранный) рядом с этим скриптом." >&2
+# ---------- 1. /reg — создаём аккаунт (models.Registration) ----------
+log "Регистрирую аккаунт..."
+
+WG_LIKE_KEY="$(openssl rand -base64 32)"            # случайный "wg-like" ключ, не используется дальше
+SERIAL="$(openssl rand -hex 8)"                     # internal.GenerateRandomAndroidSerial
+TOS_TIME="$(date +"%Y-%m-%dT%H:%M:%S.000%:z")"      # internal.TimeAsCfString
+
+REG_BODY="$(jq -n \
+  --arg key "$WG_LIKE_KEY" \
+  --arg tos "$TOS_TIME" \
+  --arg serial "$SERIAL" \
+  '{key:$key, install_id:"", fcm_token:"", tos:$tos, model:"PC",
+    serial_number:$serial, os_version:"", key_type:"curve25519",
+    tunnel_type:"wireguard", locale:"en_US"}')"
+
+REG_RESP="$(curl -fsS -X POST "$API_URL/$API_VERSION/reg" \
+  -H "$UA_HEADER" -H "$CFVER_HEADER" -H "$CT_HEADER" \
+  -H "Connection: Keep-Alive" \
+  -H "CF-Access-Jwt-Assertion: $JWT" \
+  -d "$REG_BODY")"
+
+DEVICE_ID="$(echo "$REG_RESP" | jq -r '.id // empty')"
+ACCESS_TOKEN="$(echo "$REG_RESP" | jq -r '.token // empty')"
+
+if [[ -z "$DEVICE_ID" || -z "$ACCESS_TOKEN" ]]; then
+  echo "Регистрация не удалась. Ответ сервера:" >&2
+  echo "$REG_RESP" >&2
+  exit 1
+fi
+log "Устройство создано: $DEVICE_ID"
+
+# ---------- 2. Генерируем ECDSA P-256 пару ключей (internal.GenerateEcKeyPair) ----------
+log "Генерирую ключ устройства (ECDSA P-256)..."
+
+openssl ecparam -name prime256v1 -genkey -noout -out "$WORKDIR/priv.pem" 2>/dev/null
+# SEC1 DER == формат x509.MarshalECPrivateKey в Go
+openssl ec -in "$WORKDIR/priv.pem" -outform DER -out "$WORKDIR/priv.der" 2>/dev/null
+# PKIX DER == формат x509.MarshalPKIXPublicKey в Go
+openssl ec -in "$WORKDIR/priv.pem" -pubout -outform DER -out "$WORKDIR/pub.der" 2>/dev/null
+
+PRIVATE_KEY_B64="$(base64 -w0 "$WORKDIR/priv.der")"
+PUB_KEY_B64="$(base64 -w0 "$WORKDIR/pub.der")"
+
+# ---------- 3. PATCH /reg/{id} — энроллим MASQUE-ключ (models.DeviceUpdate) ----------
+log "Энроллю ключ на сервере..."
+
+if [[ -n "$DEVICE_NAME" ]]; then
+  ENROLL_BODY="$(jq -n --arg key "$PUB_KEY_B64" --arg name "$DEVICE_NAME" \
+    '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}')"
+else
+  ENROLL_BODY="$(jq -n --arg key "$PUB_KEY_B64" \
+    '{key:$key, key_type:"secp256r1", tunnel_type:"masque"}')"
+fi
+
+ENROLL_RESP="$(curl -fsS -X PATCH "$API_URL/$API_VERSION/reg/$DEVICE_ID" \
+  -H "$UA_HEADER" -H "$CFVER_HEADER" -H "$CT_HEADER" \
+  -H "Connection: Keep-Alive" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -d "$ENROLL_BODY")"
+
+PEER_PUBKEY="$(echo "$ENROLL_RESP" | jq -r '.config.peers[0].public_key // empty')"
+EP_V4_RAW="$(echo "$ENROLL_RESP" | jq -r '.config.peers[0].endpoint.v4 // empty')"
+EP_V6_RAW="$(echo "$ENROLL_RESP" | jq -r '.config.peers[0].endpoint.v6 // empty')"
+IPV4="$(echo "$ENROLL_RESP" | jq -r '.config.interface.addresses.v4 // empty')"
+IPV6="$(echo "$ENROLL_RESP" | jq -r '.config.interface.addresses.v6 // empty')"
+
+if [[ -z "$PEER_PUBKEY" ]]; then
+  echo "Энроллмент не удался. Ответ сервера:" >&2
+  echo "$ENROLL_RESP" >&2
   exit 1
 fi
 
-# На случай если git не сохранил бит исполнения при клонировании
-chmod +x "$USQUE_BIN" 2>/dev/null || true
+# strip ":0" от IPv4-эндпоинта и "[", "]:0" от IPv6 — как в register.go
+EP_V4="${EP_V4_RAW%:0}"
+EP_V6_TMP="${EP_V6_RAW#\[}"
+EP_V6="${EP_V6_TMP%]:0}"
 
-if ! have jq; then
-  echo "Не найден jq. Установите: sudo apt-get install -y jq" >&2
-  exit 1
-fi
-
-echo "[*] Регистрирую устройство..." >&2
-"$USQUE_BIN" register --jwt "$JWT" -c "$CONFIG_FILE"
-
-if [[ ! -f "$CONFIG_FILE" ]]; then
-  echo "config.json не создан, проверьте вывод usque выше." >&2
-  exit 1
-fi
-
-PRIVATE_KEY="$(jq -r '.private_key // empty' "$CONFIG_FILE")"
-PUB_KEY="$(jq -r '.endpoint_pub_key // empty' "$CONFIG_FILE")"
-ACCESS_TOKEN="$(jq -r '.access_token // empty' "$CONFIG_FILE")"
+# ---------- 4. Собираем config.json в точности как config.Config в usque ----------
+jq -n \
+  --arg private_key "$PRIVATE_KEY_B64" \
+  --arg endpoint_v4 "$EP_V4" \
+  --arg endpoint_v6 "$EP_V6" \
+  --arg endpoint_pub_key "$PEER_PUBKEY" \
+  --arg id "$DEVICE_ID" \
+  --arg access_token "$ACCESS_TOKEN" \
+  --arg ipv4 "$IPV4" \
+  --arg ipv6 "$IPV6" \
+  '{private_key:$private_key, endpoint_v4:$endpoint_v4, endpoint_v6:$endpoint_v6,
+    endpoint_h2_v4:"162.159.198.2", endpoint_h2_v6:"",
+    endpoint_pub_key:$endpoint_pub_key, id:$id, access_token:$access_token,
+    ipv4:$ipv4, ipv6:$ipv6}' > "$CONFIG_FILE"
 
 echo
 echo "=== Готово ==="
 echo "config file:       $CONFIG_FILE"
-echo "private_key:       $PRIVATE_KEY"
-echo "endpoint_pub_key:  $PUB_KEY"
+echo "private_key:       $PRIVATE_KEY_B64"
+echo "endpoint_pub_key:  $PEER_PUBKEY"
 echo "access_token:      $ACCESS_TOKEN"
